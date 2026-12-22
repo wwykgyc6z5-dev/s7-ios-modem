@@ -12,10 +12,10 @@ index b7047c1..9dce3a4 100644
  bsd/dev/sweet_apple80211.c		standard
 diff --git a/bsd/dev/herolte_modem.c b/bsd/dev/herolte_modem.c
 new file mode 100644
-index 0000000..9b32ad7
+index 0000000..648c015
 --- /dev/null
 +++ b/bsd/dev/herolte_modem.c
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,925 @@
 +/*
 + * heromodem=1, the first step of the cellular modem: boot the Galaxy S7's Shannon 335 (the CP) from iOS, and see
 + * it ask for its IPC link.
@@ -56,7 +56,7 @@ index 0000000..9b32ad7
 +
 +extern vnode_t rootvnode;
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-+extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 +extern void thread_deallocate(thread_t);
@@ -74,6 +74,9 @@ index 0000000..9b32ad7
 +#define HM_MBOX_PA      0x10540000u     /* mcu_ipc */
 +#define HM_CAL_PA       0x020C7800u     /* SYSRAM: DRAM calibration the CP gets at IPC + 0x1000 */
 +#define HM_CAL_BYTES    0x800u
++#ifndef VM_WIMG_WCOMB
++#define VM_WIMG_WCOMB   0x6u            /* osfmk/arm/memory_types.h: not cacheable, coherent */
++#endif
 +
 +/* mcu_ipc registers. The AP rings the CP through INTGR1; the CP's rings show in INTSR0's upper half. */
 +#define MB_INTCR0       0x0cu
@@ -84,6 +87,7 @@ index 0000000..9b32ad7
 +#define MB_ISSR(n)      (0x80u + 4u * (n))
 +#define MBX_AP2CP_MSG   0               /* shared registers, by number */
 +#define MBX_CP2AP_MSG   1
++#define MBX_AP2CP_STATUS 4
 +#define MBX_CP2AP_STATUS 5
 +#define MBX_AP2CP_ACTIVE 6
 +#define MBX_CP2AP_ACTIVE 9
@@ -424,22 +428,14 @@ index 0000000..9b32ad7
 +
 +	hm_mbox = ml_io_map(HM_MBOX_PA, 0x1000);
 +	hm_cal = ml_io_map(HM_CAL_PA, HM_CAL_BYTES);
-+	hm_ipc = ml_io_map_wcomb(HM_IPC_PA, HM_IPC_BYTES);
-+	vm_offset_t shm = ml_io_map_wcomb(HM_SHM_PA, HM_BOOT_BYTES);
++	/* Out of kernel_map, not the 64 MiB io_submap that ml_io_map_wcomb takes from (and panics when it is full). */
++	hm_ipc = ml_io_map_unmappable(HM_IPC_PA, HM_IPC_BYTES, VM_WIMG_WCOMB);
++	vm_offset_t shm = ml_io_map_unmappable(HM_SHM_PA, HM_BOOT_BYTES, VM_WIMG_WCOMB);
 +	if (!hm_mbox || !hm_cal || !hm_ipc || !shm) {
 +		printf("HEROLTE MODEM: mapping failed\n");
 +		return ENOMEM;
 +	}
-+	int64_t ns = hm_ctrl_read(CTRL_NS), s = hm_ctrl_read(CTRL_S);
-+	printf("HEROLTE MODEM: CP_CTRL_NS %#llx CP_CTRL_S %#llx\n", ns, s);
-+	if (ns < 0 || s < 0) {
-+		return EPERM;
-+	}
-+	if (ns & CP_PWRON) {
-+		printf("HEROLTE MODEM: the CP is already on; this step only boots it from off\n");
-+		ml_io_unmap(shm, HM_BOOT_BYTES);
-+		return EBUSY;
-+	}
++	/* Until the firmware check passes, the secure monitor answers CP_CTRL reads with error 11 (TWRP's log too). */
 +
 +	/* The firmware, as cbd's IOCTL_SECURITY_REQ (re-init), IOCTL_DPRAM_SEND_BOOT x3, IOCTL_SECURITY_REQ (check). */
 +	printf("HEROLTE MODEM: security re-init: %d\n", (int32_t)hm_smc(SMC_CP, 2, 0, 0, NULL));
@@ -475,8 +471,15 @@ index 0000000..9b32ad7
 +	hm_wr(hm_mbox, MB_ISSR(MBX_ET_DAC_CAL), (uint32_t)((x2 >> 16) & 0xffffu));
 +	hm_wr(hm_mbox, MB_ISSR(MBX_AP2CP_ACTIVE), 1);
 +	printf("HEROLTE MODEM: info %#x, ET_DAC_CAL %#llx\n", hm_info, (x2 >> 16) & 0xffffu);
-+	if (hm_ctrl_write(CTRL_NS, (uint32_t)ns | CP_PWRON) != 0 || (s = hm_ctrl_read(CTRL_S)) < 0 ||
-+	    hm_ctrl_write(CTRL_S, (uint32_t)s | CP_START) != 0) {
++	int64_t ns = hm_ctrl_read(CTRL_NS), s = hm_ctrl_read(CTRL_S);
++	printf("HEROLTE MODEM: CP_CTRL_NS %#llx CP_CTRL_S %#llx\n", ns, s);
++	if (ns < 0 || s < 0) {
++		return EPERM;
++	}
++	if (!(ns & CP_PWRON) && hm_ctrl_write(CTRL_NS, (uint32_t)ns | CP_PWRON) != 0) {
++		return EPERM;
++	}
++	if ((s = hm_ctrl_read(CTRL_S)) < 0 || hm_ctrl_write(CTRL_S, (uint32_t)s | CP_START) != 0) {
 +		return EPERM;
 +	}
 +	printf("HEROLTE MODEM: CP on: CP_CTRL_NS %#llx CP_CTRL_S %#llx\n", hm_ctrl_read(CTRL_NS), hm_ctrl_read(CTRL_S));
@@ -501,6 +504,7 @@ index 0000000..9b32ad7
 +		printf("HEROLTE MODEM: the boot magic does not stick (%#x)\n", hm_rd(hm_ipc, IPC_MAGIC));
 +		return EIO;
 +	}
++	hm_wr(hm_mbox, MB_ISSR(MBX_AP2CP_STATUS), 1);    /* modem_boot_confirm: the AP is ready */
 +
 +	/* cbd's handshake */
 +	if ((error = hm_handshake(0x900d, 0xa00d)) != 0 || (error = hm_handshake(0x9f00, 0xaf00)) != 0) {
