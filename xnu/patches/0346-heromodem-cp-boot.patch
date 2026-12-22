@@ -12,10 +12,10 @@ index b7047c1..9dce3a4 100644
  bsd/dev/sweet_apple80211.c		standard
 diff --git a/bsd/dev/herolte_modem.c b/bsd/dev/herolte_modem.c
 new file mode 100644
-index 0000000..648c015
+index 0000000..e6d38e2
 --- /dev/null
 +++ b/bsd/dev/herolte_modem.c
-@@ -0,0 +1,925 @@
+@@ -0,0 +1,1075 @@
 +/*
 + * heromodem=1, the first step of the cellular modem: boot the Galaxy S7's Shannon 335 (the CP) from iOS, and see
 + * it ask for its IPC link.
@@ -26,9 +26,9 @@ index 0000000..648c015
 + * with which it asks the AP to lay out its SBD rings. This step stops there, logs, and powers the CP off again.
 + * Everything is polled: the mailbox's interrupt (SPI 338) is left alone.
 + *
-+ * The firmware is the phone's own, in the drop zone, not in this repository:
-+ *   /private/var/herolte/modem/radio.bin    the RADIO partition (at least as far as its table says BOOT and MAIN go)
-+ *   /private/var/herolte/modem/nv_data.bin  EFS's nv_data.bin: the phone's identity (IMEI); never publish it
++ * The firmware is the phone's own: BOOT and MAIN straight from its RADIO partition (read only), and
++ *   /private/var/herolte/modem/nv_data.bin  EFS's nv_data.bin, by the drop zone: the phone's identity (IMEI);
++ *                                           never publish it, it is not in this repository
 + * Nothing is written to the phone's partitions.
 + *
 + * Boot-args: heromodem=1 to run it; heromodem_info=N, the value Linux leaves in mailbox register 33 (the board's
@@ -36,7 +36,7 @@ index 0000000..648c015
 + *
 + * heromodem=2 goes on (step two): the SBD rings laid out as Linux lays them out for this phone's channel table (the
 + * one TWRP's kernel has; s7modem's copy of the IPC region checks it), PIF_INIT_DONE, PHONE_START, INIT_END, and then
-+ * heromodem_secs (120) seconds of Samsung IPC on the FMT and RFS channels, as s7modem talks it on Linux: power up,
++ * heromodem_secs (120; 0: until the phone restarts) seconds of Samsung IPC on the FMT and RFS channels, as s7modem talks it on Linux: power up,
 + * the modem's versions, normal power, SIM and network registration every 10 s. The modem's NV reads are served
 + * from nv_data.bin; its NV writes are acknowledged and not kept. Then the CP is powered off.
 + */
@@ -50,6 +50,7 @@ index 0000000..648c015
 +#include <sys/vnode_internal.h>
 +#include <sys/kauth.h>
 +#include <kern/clock.h>
++#include <kern/kalloc.h>
 +#include <kern/thread.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
@@ -61,10 +62,18 @@ index 0000000..648c015
 +extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 +extern void thread_deallocate(thread_t);
 +extern void IOSleep(unsigned milliseconds);
++/* bsd/dev/herolte_ufs.c */
++extern int herolte_ufs_partition(const char *want, uint64_t *first_block, uint64_t *nblocks);
++extern int herolte_ufs_read_lba(uint64_t lba, uint32_t count, void *dst);
++extern void herolte_log_sync(uint32_t ms);
 +void herolte_modem_start(void);
 +
-+#define HM_RADIO        "/private/var/herolte/modem/radio.bin"
++#define HM_RADIO        "RADIO"         /* GPT partition: a 512-byte table, then BOOT, MAIN... */
++#define HM_BLOCK        4096u
 +#define HM_NV           "/private/var/herolte/modem/nv_data.bin"
++#define HM_CHUNK        (256u * 1024u)  /* firmware copied at a time */
++#define HM_FMT_MSG      0x4000u         /* longest message put together from the CP: FMT */
++#define HM_RFS_MSG      0x40000u        /* and RFS: its NV writes reach 83 KB (s7modem on TWRP, 2026-12-22) */
 +
 +/* Memory (exynos8890-rmem.dtsi, modem-ss335ap-pdata.dtsi) */
 +#define HM_SHM_PA       0xF0000000u     /* reserved for the CP, 136 MiB; XNU's RAM banks stop below it */
@@ -183,6 +192,7 @@ index 0000000..648c015
 +} __attribute__((packed));
 +
 +static vm_offset_t hm_mbox, hm_ipc, hm_cal;
++static uint64_t hm_radio_lba, hm_radio_blocks;
 +static uint32_t hm_info = 0x8, hm_mode, hm_secs = 120;     /* info: sys_rev 8, one SIM (TWRP's log) */
 +
 +static uint32_t
@@ -265,7 +275,7 @@ index 0000000..648c015
 +	return size;
 +}
 +
-+/* len bytes of a file from off to dst (kernel memory or the write-combined shared memory); 0 or an errno. */
++/* len bytes of a file from off to dst (ordinary kernel memory); 0 or an errno. */
 +static int
 +hm_read(const char *path, uint64_t off, void *dst, uint32_t len)
 +{
@@ -285,6 +295,64 @@ index 0000000..648c015
 +		done += (uint32_t)(n - resid);
 +	}
 +	vnode_close(vp, FREAD, ctx);
++	return error;
++}
++
++/* len bytes of RADIO from off to dst (ordinary kernel memory), through tmp (HM_CHUNK + HM_BLOCK bytes). */
++static int
++hm_radio_read(uint64_t off, void *dst, uint32_t len, uint8_t *tmp)
++{
++	uint32_t skip = (uint32_t)(off % HM_BLOCK), blocks = (skip + len + HM_BLOCK - 1) / HM_BLOCK;
++	uint64_t block = off / HM_BLOCK;
++	if (len > HM_CHUNK || block >= hm_radio_blocks || blocks > hm_radio_blocks - block) {
++		return EINVAL;
++	}
++	int error = herolte_ufs_read_lba(hm_radio_lba + block, blocks, tmp);
++	if (error == 0) {
++		memcpy(dst, tmp + skip, len);
++	}
++	return error;
++}
++
++/*
++ * One part of the firmware into the CP's memory at dst (write-combined), through ordinary memory, in 32-bit stores,
++ * and read back: a bad copy would only show as a firmware check that fails.
++ */
++static int
++hm_load(bool nv, uint32_t off, vm_offset_t dst, uint32_t len)
++{
++	uint8_t *buf = kalloc_data(HM_CHUNK, Z_WAITOK), *tmp = kalloc_data(HM_CHUNK + HM_BLOCK, Z_WAITOK);
++	uint32_t bad = 0;
++	int error = (buf == NULL || tmp == NULL) ? ENOMEM : 0;
++	for (uint32_t done = 0; done < len && error == 0;) {
++		uint32_t n = MIN(len - done, HM_CHUNK);
++		error = nv ? hm_read(HM_NV, (uint64_t)off + done, buf, n) : hm_radio_read((uint64_t)off + done, buf, n, tmp);
++		if (error != 0) {
++			break;
++		}
++		for (uint32_t i = 0; i < n; i += 4) {
++			uint32_t w = 0;
++			memcpy(&w, buf + i, MIN(n - i, 4u));
++			*(volatile uint32_t *)(dst + done + i) = w;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		for (uint32_t i = 0; i < n; i += 4) {
++			uint32_t w = 0;
++			memcpy(&w, buf + i, MIN(n - i, 4u));
++			bad += *(volatile uint32_t *)(dst + done + i) != w;
++		}
++		done += n;
++	}
++	if (buf != NULL) {
++		kfree_data(buf, HM_CHUNK);
++	}
++	if (tmp != NULL) {
++		kfree_data(tmp, HM_CHUNK + HM_BLOCK);
++	}
++	if (bad != 0) {
++		printf("HEROLTE MODEM: %u words read back wrong\n", bad);
++		error = EIO;
++	}
 +	return error;
 +}
 +
@@ -308,13 +376,29 @@ index 0000000..648c015
 +		return 0;
 +	}
 +	hm_wr(hm_mbox, MB_INTCR0, st);
-+	if (st & ~(1u << (16 + IRQ_CP2AP_MSG))) {
++	static unsigned others;                         /* bus speed and PCIe L1SS wishes, on Linux; no answer expected */
++	if ((st & ~(1u << (16 + IRQ_CP2AP_MSG))) && others++ < 40) {
 +		printf("HEROLTE MODEM: mailbox interrupts %#x (CP active %u)\n", st >> 16, hm_rd(hm_mbox, MB_ISSR(MBX_CP2AP_ACTIVE)));
 +	}
 +	if (st & (1u << (16 + IRQ_CP2AP_MSG))) {
 +		return 0x10000u | (hm_rd(hm_mbox, MB_ISSR(MBX_CP2AP_MSG)) & 0xffffu);
 +	}
 +	return 0;
++}
++
++/* What there is to see when a step fails. */
++static void
++hm_dump(void)
++{
++	printf("HEROLTE MODEM: mailbox INTMR0 %#x INTSR0 %#x; IPC", hm_rd(hm_mbox, MB_INTMR0), hm_rd(hm_mbox, MB_INTSR0));
++	for (uint32_t off = IPC_MAGIC; off <= RAW_RX_TAIL; off += 4) {
++		printf(" %x", hm_rd(hm_ipc, off));
++	}
++	printf("; ISSR");
++	for (unsigned i = 0; i < 36; i++) {
++		printf(" %x", hm_rd(hm_mbox, MB_ISSR(i)));
++	}
++	printf("\n");
 +}
 +
 +/* One SIPC5 frame on the boot channel, into the raw TX queue (no interrupt: the CP's boot loader polls it). */
@@ -382,6 +466,10 @@ index 0000000..648c015
 +		uint32_t m = hm_mbox_poll(), ch, word;
 +		if (m) {
 +			printf("HEROLTE MODEM: boot: CP rang %#x\n", m & 0xffffu);
++			if ((m & CMD_VALID) && ((m & CMD_FIELD) == CMD_CRASH_RESET || (m & CMD_FIELD) == CMD_CRASH_EXIT)) {
++				printf("HEROLTE MODEM: the CP crashed\n");
++				return EIO;
++			}
 +		}
 +		for (unsigned q = 0; q < 2; q++) {
 +			while (hm_boot_recv(&hm_rxqs[q], &ch, &word)) {
@@ -398,33 +486,60 @@ index 0000000..648c015
 +	return ETIMEDOUT;
 +}
 +
++static struct hm_toc hm_toc[512 / sizeof(struct hm_toc)];
++static const struct hm_toc *hm_part[3];                 /* BOOT, MAIN, NV */
++
++/* RADIO's table, and whether its parts fit; the parts are checked against the CP's memory here, once. */
 +static int
-+hm_boot(void)
++hm_read_table(void)
 +{
-+	static struct hm_toc toc[512 / sizeof(struct hm_toc)];
-+	off_t radio_size = hm_file_size(HM_RADIO), nv_size = hm_file_size(HM_NV);
-+	int error = hm_read(HM_RADIO, 0, toc, sizeof(toc));
++	static const char *const names[3] = { "BOOT", "MAIN", "NV" };
++	uint8_t *block = kalloc_data(HM_BLOCK, Z_WAITOK);
++	int error = ENXIO;
++	for (unsigned t = 0; t < 120 && error == ENXIO; t++) {          /* ENXIO: the storage is not up yet */
++		if (t != 0) {
++			IOSleep(1000);
++		}
++		error = herolte_ufs_partition(HM_RADIO, &hm_radio_lba, &hm_radio_blocks);
++	}
++	if (error == 0) {
++		error = block == NULL ? ENOMEM : herolte_ufs_read_lba(hm_radio_lba, 1, block);
++	}
++	if (error == 0) {
++		memcpy(hm_toc, block, sizeof(hm_toc));
++	}
++	if (block != NULL) {
++		kfree_data(block, HM_BLOCK);
++	}
 +	if (error != 0) {
-+		printf("HEROLTE MODEM: %s: error %d\n", HM_RADIO, error);
++		printf("HEROLTE MODEM: RADIO partition: error %d\n", error);
 +		return error;
 +	}
-+	for (unsigned i = 0; i < sizeof(toc) / sizeof(toc[0]) && toc[i].name[0]; i++) {
-+		printf("HEROLTE MODEM: table %.12s offset %#x load %#x size %u\n", toc[i].name, toc[i].offset, toc[i].loadaddr, toc[i].size);
++	printf("HEROLTE MODEM: RADIO at block %#llx, %llu blocks\n", hm_radio_lba, hm_radio_blocks);
++	for (unsigned i = 0; i < sizeof(hm_toc) / sizeof(hm_toc[0]) && hm_toc[i].name[0]; i++) {
++		printf("HEROLTE MODEM: table %.12s offset %#x load %#x size %u\n", hm_toc[i].name, hm_toc[i].offset, hm_toc[i].loadaddr, hm_toc[i].size);
 +	}
-+	const struct hm_toc *boot = hm_toc_find(toc, "BOOT"), *main = hm_toc_find(toc, "MAIN"), *nv = hm_toc_find(toc, "NV");
-+	if (boot == NULL || main == NULL || nv == NULL) {
-+		printf("HEROLTE MODEM: BOOT, MAIN or NV missing from the table\n");
-+		return EINVAL;
-+	}
-+	const struct hm_toc *part[3] = { boot, main, nv };
 +	for (unsigned i = 0; i < 3; i++) {
-+		uint64_t at = (uint64_t)part[i]->loadaddr - boot->loadaddr, end = (uint64_t)part[i]->offset + part[i]->size;
-+		if (part[i]->loadaddr < boot->loadaddr || at + part[i]->size > HM_BOOT_BYTES ||
-+		    end > (uint64_t)(i == 2 ? nv_size : radio_size)) {
-+			printf("HEROLTE MODEM: %.12s does not fit (radio.bin %lld bytes, nv_data.bin %lld)\n", part[i]->name, radio_size, nv_size);
++		if ((hm_part[i] = hm_toc_find(hm_toc, names[i])) == NULL) {
++			printf("HEROLTE MODEM: no %s in the table\n", names[i]);
++			return EINVAL;
++		}
++		uint64_t at = (uint64_t)hm_part[i]->loadaddr - hm_part[0]->loadaddr;
++		uint64_t end = (uint64_t)hm_part[i]->offset + hm_part[i]->size;
++		if (hm_part[i]->loadaddr < hm_part[0]->loadaddr || (at & 3) != 0 || hm_part[i]->size == 0 ||
++		    at + hm_part[i]->size > HM_BOOT_BYTES || (i != 2 && end > hm_radio_blocks * HM_BLOCK)) {
++			printf("HEROLTE MODEM: %s does not fit\n", names[i]);
 +			return EINVAL;
 +		}
 +	}
++	return 0;
++}
++
++static int
++hm_boot(void)
++{
++	const struct hm_toc *boot = hm_part[0];
++	int error = 0;
 +
 +	hm_mbox = ml_io_map(HM_MBOX_PA, 0x1000);
 +	hm_cal = ml_io_map(HM_CAL_PA, HM_CAL_BYTES);
@@ -436,20 +551,24 @@ index 0000000..648c015
 +		return ENOMEM;
 +	}
 +	/* Until the firmware check passes, the secure monitor answers CP_CTRL reads with error 11 (TWRP's log too). */
++	printf("HEROLTE MODEM: mapped; asking the secure monitor to start over\n");
++	herolte_log_sync(3000);
 +
 +	/* The firmware, as cbd's IOCTL_SECURITY_REQ (re-init), IOCTL_DPRAM_SEND_BOOT x3, IOCTL_SECURITY_REQ (check). */
 +	printf("HEROLTE MODEM: security re-init: %d\n", (int32_t)hm_smc(SMC_CP, 2, 0, 0, NULL));
 +	for (unsigned i = 0; i < 3 && error == 0; i++) {
-+		error = hm_read(i == 2 ? HM_NV : HM_RADIO, part[i]->offset,
-+		    (void *)(shm + (part[i]->loadaddr - boot->loadaddr)), part[i]->size);
-+		printf("HEROLTE MODEM: %.12s: %u bytes to +%#x: %d\n", part[i]->name, part[i]->size, part[i]->loadaddr - boot->loadaddr, error);
++		const struct hm_toc *t = hm_part[i];
++		error = hm_load(i == 2, t->offset, shm + (t->loadaddr - boot->loadaddr), t->size);
++		printf("HEROLTE MODEM: %.12s: %u bytes to +%#x: %d\n", t->name, t->size, t->loadaddr - boot->loadaddr, error);
 +	}
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +	ml_io_unmap(shm, HM_BOOT_BYTES);        /* the secure world locks it once checked: no mapping left to touch it */
 +	if (error != 0) {
 +		return error;
 +	}
-+	int32_t r = (int32_t)hm_smc(SMC_CP, 0, boot->size, main->size, NULL);       /* an int, as Linux reads it */
++	printf("HEROLTE MODEM: asking the secure monitor to check the firmware (this CPU is away for ~0.25 s)\n");
++	herolte_log_sync(3000);
++	int32_t r = (int32_t)hm_smc(SMC_CP, 0, boot->size, hm_part[1]->size, NULL);       /* an int, as Linux reads it */
 +	printf("HEROLTE MODEM: secure firmware check: %d%s\n", r, r == 0 ? " (accepted)" : "");
 +	if (r != 0) {
 +		return EPERM;
@@ -476,6 +595,8 @@ index 0000000..648c015
 +	if (ns < 0 || s < 0) {
 +		return EPERM;
 +	}
++	printf("HEROLTE MODEM: powering the CP on\n");
++	herolte_log_sync(3000);
 +	if (!(ns & CP_PWRON) && hm_ctrl_write(CTRL_NS, (uint32_t)ns | CP_PWRON) != 0) {
 +		return EPERM;
 +	}
@@ -711,6 +832,16 @@ index 0000000..648c015
 +			printf("HEROLTE MODEM: SIM status %#x%s\n", d[0], d[0] == 0 ? " (ready)" : d[0] == 0x80 ? " (no card)" : "");
 +		}
 +		break;
++	case 0x0803:                                    /* NET_SERVING_NETWORK: the PLMN from byte 3 */
++		if (dn >= 9) {
++			printf("HEROLTE MODEM: network %.6s\n", (const char *)d + 3);
++		}
++		break;
++	case 0x080c:                                    /* the operator's name: its length at 3, the text from 5 */
++		if (dn > 5) {
++			printf("HEROLTE MODEM: operator %.*s\n", (int)MIN((uint32_t)d[3], dn - 5), (const char *)d + 5);
++		}
++		break;
 +	case 0x0805:                                    /* NET_REGIST */
 +		if (dn >= 3) {
 +			printf("HEROLTE MODEM: registration: act %#x domain %u status %u%s\n", d[0], d[1], d[2],
@@ -768,6 +899,7 @@ index 0000000..648c015
 +	bool more, last;
 +};
 +static unsigned hm_dropped;
++static uint8_t *hm_msg[2];                      /* HM_FMT_MSG, HM_RFS_MSG bytes */
 +
 +static void
 +hm_rx_slot(unsigned id, uint32_t slot, uint32_t len, uint8_t *m, uint32_t cap, struct hm_rx_state *st)
@@ -776,14 +908,17 @@ index 0000000..648c015
 +	vm_offset_t src = hm_ipc + r->buffs + slot * r->size;
 +	uint32_t from = 0, to = len;
 +	if (!st->more) {
-+		uint8_t f[5];
++		uint8_t f[6];
 +		for (unsigned i = 0; i < sizeof(f); i++) {
 +			f[i] = *(volatile uint8_t *)(src + i);
 +		}
 +		uint32_t frame = f[2] | (uint32_t)f[3] << 8;
-+		bool multi = (f[0] & 0x03u) == 0x03u;
-+		from = multi ? 5u : (f[0] & 0x02u) ? 6u : 4u;
-+		if ((f[0] & 0xf8u) != 0xf8u || f[1] != hm_chans[id].ch || frame < from) {
++		bool multi = (f[0] & 0x03u) == 0x03u, ext = (f[0] & 0x03u) == 0x02u;
++		if (ext) {                              /* past 64 KiB: a 32-bit length */
++			frame |= (uint32_t)f[4] << 16 | (uint32_t)f[5] << 24;
++		}
++		from = multi ? 5u : ext ? 6u : 4u;
++		if ((f[0] & 0xf8u) != 0xf8u || f[1] != hm_chans[id].ch || frame < from || len < from) {
 +			printf("HEROLTE MODEM: ring %u: not a frame (%02x %02x %02x %02x)\n", id, f[0], f[1], f[2], f[3]);
 +			st->have = 0;
 +			return;
@@ -825,8 +960,7 @@ index 0000000..648c015
 +static void
 +hm_rx_all(void)
 +{
-+	static uint8_t buf[2][0x10000];                 /* FMT, RFS: a message being put together */
-+	static struct hm_rx_state st[2];
++	static struct hm_rx_state st[2];                /* FMT, RFS: a message being put together, in hm_msg */
 +	for (unsigned id = 0; id < HM_NCH; id++) {
 +		const struct hm_rb *r = &hm_rb[id][DL];
 +		uint32_t wp = hm_rd16(hm_rbp(id, DL, true)), rp = hm_rd16(hm_rbp(id, DL, false));
@@ -834,7 +968,7 @@ index 0000000..648c015
 +			uint32_t len = hm_rd(hm_ipc, r->size_v + 4u * rp) & 0xffffu;
 +			if ((id == HM_FMT || id == HM_RFS) && len > 0 && len <= r->size) {
 +				unsigned k = id == HM_FMT ? 0 : 1;
-+				hm_rx_slot(id, rp, len, buf[k], sizeof(buf[k]), &st[k]);
++				hm_rx_slot(id, rp, len, hm_msg[k], k == 0 ? HM_FMT_MSG : HM_RFS_MSG, &st[k]);
 +			} else {
 +				hm_dropped++;
 +			}
@@ -847,6 +981,11 @@ index 0000000..648c015
 +static int
 +hm_link(void)
 +{
++	hm_msg[0] = kalloc_data(HM_FMT_MSG, Z_WAITOK);
++	hm_msg[1] = kalloc_data(HM_RFS_MSG, Z_WAITOK);
++	if (hm_msg[0] == NULL || hm_msg[1] == NULL) {
++		return ENOMEM;
++	}
 +	hm_sbd_layout();
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +	hm_ring_cp(INT_VALID | CMD_VALID | CMD_PIF_INIT_DONE);
@@ -879,7 +1018,13 @@ index 0000000..648c015
 +{
 +	uint64_t ticks = 0;
 +	uint8_t asked = 0;
-+	for (uint32_t t = 0; t < secs * 100u; t++) {    /* 10 ms steps */
++	for (uint32_t t = 0; secs == 0 || t < secs * 100u; t++) {       /* 10 ms steps */
++		if (t == 2000 && !hm_normal_power) {    /* without a SIM there is no SMS_DEVICE_READY */
++			uint8_t normal[2] = { 0x02, 0x02 };
++			printf("HEROLTE MODEM: no SMS_DEVICE_READY in 20 s, asking for normal power anyway\n");
++			hm_fmt_send(0x0107, 1, normal, 2);
++			hm_normal_power = true;
++		}
 +		uint32_t m = hm_mbox_poll();
 +		if (m && (m & CMD_VALID)) {
 +			uint32_t cmd = m & CMD_FIELD;
@@ -905,28 +1050,33 @@ index 0000000..648c015
 +static void
 +hm_thread(__unused void *arg, __unused wait_result_t wr)
 +{
-+	/* The drop zone writes the files once launchd has remounted the root volume: wait for both, whole. */
-+	off_t last = -1;
-+	for (unsigned t = 0; t < 300; t++) {           /* up to 5 minutes */
-+		off_t radio = hm_file_size(HM_RADIO), nv = hm_file_size(HM_NV);
-+		if (radio > 512 && nv > 0 && radio + nv == last) {
-+			break;
-+		}
-+		last = (radio > 0 && nv > 0) ? radio + nv : -1;
-+		IOSleep(1000);
-+	}
-+	if (last <= 0) {
-+		printf("HEROLTE MODEM: %s or %s missing\n", HM_RADIO, HM_NV);
++	int error = hm_read_table();
++	if (error != 0) {
 +		return;
 +	}
-+	int error = hm_boot();
++	/* The drop zone writes the NV data once launchd has remounted the root volume: wait for all of it. */
++	off_t want = (off_t)hm_part[2]->offset + hm_part[2]->size, have = -1;
++	for (unsigned t = 0; t < 300 && (have = hm_file_size(HM_NV)) < want; t++) {     /* up to 5 minutes */
++		IOSleep(1000);
++	}
++	if (have < want) {
++		printf("HEROLTE MODEM: %s: %lld bytes, %lld wanted\n", HM_NV, have, want);
++		return;
++	}
++	IOSleep(1000);
++	error = hm_boot();
 +	printf("HEROLTE MODEM: step one: %s (%d)\n", error == 0 ? "done" : "failed", error);
 +	if (error == 0 && hm_mode >= 2 && (error = hm_link()) == 0) {
 +		hm_talk(hm_secs);
 +	}
 +	if (hm_mbox) {
++		if (error != 0) {
++			hm_dump();
++		}
 +		hm_cp_power_off();
 +	}
++	printf("HEROLTE MODEM: end\n");
++	herolte_log_sync(3000);
 +}
 +
 +void
@@ -941,6 +1091,124 @@ index 0000000..648c015
 +	}
 +}
 +#endif /* ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index a591abc..1d8f279 100644
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -634,6 +634,26 @@ struct herolte_log_header {
+ };
+ 
+ static int herolte_log_chan;
++static uint64_t herolte_log_flushed;            /* console bytes safely on storage */
++
++/*
++ * For bsd/dev/herolte_modem.c, before a step that may take the phone down: have the log thread write what the
++ * console holds now, and wait for it (up to ms).
++ */
++void herolte_log_sync(uint32_t ms);
++
++void
++herolte_log_sync(uint32_t ms)
++{
++	const char *ring;
++	uint32_t rsize;
++	uint64_t total;
++	a5xelte_log_snapshot(&ring, &rsize, &total);
++	for (uint32_t t = 0; t < ms && os_atomic_load(&herolte_log_flushed, relaxed) < total; t += 50) {
++		wakeup(&herolte_log_chan);
++		(void)tsleep(&herolte_log_flushed, PZERO, "herologs", MAX(hz / 20, 1));
++	}
++}
+ 
+ static void
+ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -692,6 +712,7 @@ herolte_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			return;
+ 		}
+ 		flushed = total;
++		os_atomic_store(&herolte_log_flushed, total, relaxed);
+ 	}
+ }
+ 
+@@ -726,6 +747,78 @@ herolte_ufs_read_before_log(uint64_t back, uint32_t count, void *dst)
+ 	return error;
+ }
+ 
++/*
++ * For bsd/dev/herolte_modem.c: another GPT partition of LUN 0 (RADIO, the modem's firmware), read only. The root
++ * partition's bounds in su, which every write is checked against, are not touched.
++ */
++int herolte_ufs_partition(const char *want, uint64_t *first_block, uint64_t *nblocks);
++int herolte_ufs_read_lba(uint64_t lba, uint32_t count, void *dst);
++
++int
++herolte_ufs_partition(const char *want, uint64_t *first_block, uint64_t *nblocks)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	if (!su.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&herolte_ufs_lock);
++	int error = ufs_read_blocks(1, 1);
++	if (!error && memcmp(b, "EFI PART", 8) != 0) {
++		error = ENXIO;
++	}
++	if (!error) {
++		memcpy(&entry_lba, b + 72, 8);
++		memcpy(&nent, b + 80, 4);
++		memcpy(&esz, b + 84, 4);
++		error = (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / 128) ? ENXIO :
++		    ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	}
++	if (!error) {
++		error = ENOENT;
++		for (uint32_t i = 0; i < nent; i++) {
++			const uint8_t *e = b + i * esz;
++			unsigned c = 0;
++			while (c < 36 && want[c] != 0 && e[56 + 2 * c] == (uint8_t)want[c] && e[57 + 2 * c] == 0) {
++				c++;
++			}
++			if (want[c] != 0 || (c < 36 && (e[56 + 2 * c] | e[57 + 2 * c]) != 0)) {
++				continue;
++			}
++			uint64_t first, last;
++			memcpy(&first, e + 32, 8);
++			memcpy(&last, e + 40, 8);
++			if (last >= first) {
++				*first_block = first;
++				*nblocks = last - first + 1;
++				error = 0;
++			}
++			break;
++		}
++	}
++	lck_mtx_unlock(&herolte_ufs_lock);
++	return error;
++}
++
++int
++herolte_ufs_read_lba(uint64_t lba, uint32_t count, void *dst)
++{
++	int error = su.ready ? 0 : ENXIO;
++	for (uint32_t done = 0; done < count && !error;) {
++		uint32_t n = MIN(count - done, BOUNCE_SIZE / UFS_BLOCK);
++		lck_mtx_lock(&herolte_ufs_lock);        /* per piece: the root file system shares this queue */
++		error = ufs_read_blocks(lba + done, n);
++		if (!error) {
++			memcpy((uint8_t *)dst + (size_t)done * UFS_BLOCK,
++			    (const void *)(su.dma + DMA_BOUNCE), (size_t)n * UFS_BLOCK);
++		}
++		lck_mtx_unlock(&herolte_ufs_lock);
++		done += n;
++	}
++	return error;
++}
++
+ static void
+ herolte_log_start(void)
+ {
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 8692b66..43adc74 100644
 --- a/bsd/kern/bsd_init.c

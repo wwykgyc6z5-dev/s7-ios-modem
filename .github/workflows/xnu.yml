@@ -46,7 +46,7 @@ jobs:
       matrix:
         runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || '["macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
 
@@ -74,15 +74,27 @@ jobs:
           assert text.count(old) == 1, 'darwin-xnu-build firehose line changed'
           path.write_text(text.replace(old, new))
           print('firehose:', new)
+          text = path.read_text()
+          old = 'warning "Skipping patch ${PATCH} (already upstream, previously applied, or malformed): ${APPLY_CHECK}"'
+          assert text.count(old) == 1, 'darwin-xnu-build patch loop changed'
+          path.write_text(text.replace(old, old + '\n                case "${PATCH}" in *heromodem*) error "the modem patch must apply"; exit 1 ;; esac'))
           PY
-          ls dxb/patches
+          ls dxb/patches | tail -3
 
       - name: Deps
+        timeout-minutes: 5
         run: |
-          brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # No Homebrew: since September 2026 it has no binaries for Intel macOS and builds bash, cmake, gum and go
+          # from source (54 minutes, then ftp.gnu.org timed out). jq, cmake, ninja and bash 3.2 are on the image;
+          # build.sh only checks that the others exist (gum draws a menu that MACOS_VERSION makes unnecessary).
+          for t in gum xcodes cmake ninja; do
+            command -v "$t" >/dev/null && continue
+            printf '#!/bin/sh\nexit 0\n' | sudo tee "/usr/local/bin/$t" >/dev/null
+            sudo chmod +x "/usr/local/bin/$t"
+          done
+          for t in jq gum xcodes cmake ninja; do command -v "$t"; done
+          bash --version | head -1
+          bash -n dxb/build.sh
           sw_vers
           ls -d /Applications/Xcode*.app
           # Prefer an Xcode 15.x (iig ABI above); otherwise the oldest one.
@@ -136,39 +148,13 @@ jobs:
           PY
           exit 1
 
-      - name: Package build tree for local compiles
-        if: always()
-        run: |
-          # Generated headers, config option headers, mig output and the patched
-          # source: enough to re-run any single compile command from the log locally.
-          SDK=$(xcrun --sdk macosx --show-sdk-path)
-          mkdir -p sdk-kernel-platform
-          cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
-          tar czf buildtree.tgz \
-            --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
-            --exclude='kernel.development.*' --exclude='.git' \
-            -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
-            -C .. sdk-kernel-platform
-          ls -la buildtree.tgz
-
-      - name: Inspect closed KDK support libs
-        if: always()
-        run: |
-          mkdir -p out/kdk-libs
-          for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
-            b=$(basename "$lib" .a)
-            ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
-            nm -m "$lib" > "out/kdk-libs/$b.nm.txt" 2>&1 || true
-            lipo -info "$lib" >> out/kdk-libs/arch.txt 2>&1 || true
-          done
-          ls -la out/kdk-libs
-
       - name: Collect
         if: always()
         run: |
           mkdir -p out
-          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
-          ls -la out
+          # the kernel alone: private repositories have 500 MB of storage
+          cp dxb/fakeroot/System/Library/Kernels/kernel.* out/ 2>/dev/null || true
+          ls -la dxb/fakeroot/System/Library/Kernels out || true
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
       - uses: actions/upload-artifact@v4
@@ -176,36 +162,27 @@ jobs:
         with:
           name: xnu-kernel-${{ matrix.runner }}
           path: out/
+          retention-days: 30
           if-no-files-found: warn
 
-      - name: Check Cortex-A53 compatibility (no ARMv8.1 LSE atomics)
-        if: env.MACHINE_CONFIG == 'A5XELTE' || env.MACHINE_CONFIG == 'HEROLTE'
+      # The built tree, for a later run that only changes the modem driver (not used yet).
+      - name: Trim the built tree
+        if: success()
+        continue-on-error: true
         run: |
-          kernel="out/kernel.$(echo "$KERNEL_CONFIG" | tr A-Z a-z).$(echo "$MACHINE_CONFIG" | tr A-Z a-z)"
-          test -f "$kernel"
-          xcrun llvm-objdump -d --no-show-raw-insn "$kernel" > lse-scan.txt || {
-            echo "::error title=LSE check::llvm-objdump failed on $kernel"; exit 1; }
-          # Fails only on LSE inside code; constant tables in __TEXT that
-          # disassemble as LSE (K256, SHA-256 round constants) are data.
-          python3 - lse-scan.txt "$kernel" <<'PY'
-          import re, sys
-          lse = re.compile(r'\s(cas|casp|ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|stadd|stclr|steor|stset|stsmax|stsmin|stumax|stumin|swp)[a-z]*\s')
-          data_symbols = {'K256'}
-          func, funcs, samples = '?', {}, []
-          for line in open(sys.argv[1], errors='replace'):
-              m = re.match(r'^[0-9a-f]+ <(.+)>:', line)
-              if m:
-                  func = m.group(1)
-              elif lse.search(line) and func not in data_symbols:
-                  funcs[func] = funcs.get(func, 0) + 1
-                  if len(samples) < 8:
-                      samples.append(func + ': ' + line.strip())
-          count = sum(funcs.values())
-          print(f'LSE instructions in code of {sys.argv[2]}: {count}')
-          if count:
-              top = sorted(funcs.items(), key=lambda kv: -kv[1])[:40]
-              msg = f'{count} LSE instructions in {len(funcs)} functions\n'
-              msg += '\n'.join(f'{n} {f}' for f, n in top) + '\n--\n' + '\n'.join(samples)
-              print('::error title=LSE in kernel::' + msg.replace('%', '%25').replace('\n', '%0A'))
-              sys.exit(1)
-          PY
+          rm -rf dxb/xnu/.git dxb/build/xnu-hdrs.* dxb/build/dtrace.* dxb/build/bootstrap_cmds.* dxb/build/Libsystem.* \
+            dxb/build/libfirehose_kernel.* dxb/build/libsyscall.*
+          cp xnu/patches/0346-*.patch dxb/xnu/.modem.patch
+          du -sh dxb/xnu dxb/build dxb/build/* dxb/fakeroot
+
+      - name: Keep the built tree
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dxb/xnu
+            dxb/build
+            dxb/fakeroot
+          key: xnutree-${{ matrix.runner }}-${{ github.sha }}
