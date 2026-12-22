@@ -1,0 +1,960 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index b7047c1..9dce3a4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+ bsd/dev/herolte_drop.c			standard
+ bsd/dev/herolte_wifi.c			standard
++bsd/dev/herolte_modem.c			standard
+ bsd/dev/sweet_sta.c			standard
+ bsd/dev/sweet_net.c			standard
+ bsd/dev/sweet_apple80211.c		standard
+diff --git a/bsd/dev/herolte_modem.c b/bsd/dev/herolte_modem.c
+new file mode 100644
+index 0000000..9b32ad7
+--- /dev/null
++++ b/bsd/dev/herolte_modem.c
+@@ -0,0 +1,921 @@
++/*
++ * heromodem=1, the first step of the cellular modem: boot the Galaxy S7's Shannon 335 (the CP) from iOS, and see
++ * it ask for its IPC link.
++ *
++ * The order is the one Samsung's cbd follows on Android, as Replicant's libsamsung-ipc (herolte.c) reproduces it,
++ * with the kernel side of Linux's modem_v1 and mcu_ipc drivers behind it: the firmware into the CP's shared memory,
++ * the secure world checks it, the CP powered on, the handshake on the boot channel, and then the CP's INIT_START,
++ * with which it asks the AP to lay out its SBD rings. This step stops there, logs, and powers the CP off again.
++ * Everything is polled: the mailbox's interrupt (SPI 338) is left alone.
++ *
++ * The firmware is the phone's own, in the drop zone, not in this repository:
++ *   /private/var/herolte/modem/radio.bin    the RADIO partition (at least as far as its table says BOOT and MAIN go)
++ *   /private/var/herolte/modem/nv_data.bin  EFS's nv_data.bin: the phone's identity (IMEI); never publish it
++ * Nothing is written to the phone's partitions.
++ *
++ * Boot-args: heromodem=1 to run it; heromodem_info=N, the value Linux leaves in mailbox register 33 (the board's
++ * revision, and bit 8 for a second SIM), as s7modem's dump shows it.
++ *
++ * heromodem=2 goes on (step two): the SBD rings laid out as Linux lays them out for this phone's channel table (the
++ * one TWRP's kernel has; s7modem's copy of the IPC region checks it), PIF_INIT_DONE, PHONE_START, INIT_END, and then
++ * heromodem_secs (120) seconds of Samsung IPC on the FMT and RFS channels, as s7modem talks it on Linux: power up,
++ * the modem's versions, normal power, SIM and network registration every 10 s. The modem's NV reads are served
++ * from nv_data.bin; its NV writes are acknowledged and not kept. Then the CP is powered off.
++ */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <string.h>
++#include <sys/vnode_internal.h>
++#include <sys/kauth.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vnode_t rootvnode;
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned milliseconds);
++void herolte_modem_start(void);
++
++#define HM_RADIO        "/private/var/herolte/modem/radio.bin"
++#define HM_NV           "/private/var/herolte/modem/nv_data.bin"
++
++/* Memory (exynos8890-rmem.dtsi, modem-ss335ap-pdata.dtsi) */
++#define HM_SHM_PA       0xF0000000u     /* reserved for the CP, 136 MiB; XNU's RAM banks stop below it */
++#define HM_BOOT_BYTES   0x08000000u     /* its first 128 MiB take the firmware (shmem,ipc_offset) */
++#define HM_IPC_PA       0xF8000000u     /* then 8 MiB of IPC region */
++#define HM_IPC_BYTES    0x00800000u
++#define HM_MBOX_PA      0x10540000u     /* mcu_ipc */
++#define HM_CAL_PA       0x020C7800u     /* SYSRAM: DRAM calibration the CP gets at IPC + 0x1000 */
++#define HM_CAL_BYTES    0x800u
++
++/* mcu_ipc registers. The AP rings the CP through INTGR1; the CP's rings show in INTSR0's upper half. */
++#define MB_INTCR0       0x0cu
++#define MB_INTMR0       0x10u
++#define MB_INTSR0       0x14u
++#define MB_INTGR1       0x1cu
++#define MB_INTCR1       0x20u
++#define MB_ISSR(n)      (0x80u + 4u * (n))
++#define MBX_AP2CP_MSG   0               /* shared registers, by number */
++#define MBX_CP2AP_MSG   1
++#define MBX_CP2AP_STATUS 5
++#define MBX_AP2CP_ACTIVE 6
++#define MBX_CP2AP_ACTIVE 9
++#define MBX_ET_DAC_CAL  32
++#define MBX_INFO        33
++#define INT_AP2CP_MSG   0               /* interrupts, by number */
++#define IRQ_CP2AP_MSG   0
++#define IRQ_CP2AP_ACTIVE 4
++
++/* The secure monitor owns the CP's PMU controls and checks its firmware. */
++#define SMC_CP          0x82000700u
++#define SMC_CP_READ     3u              /* x3: which control; x0 back: value << 16, error in the low half */
++#define SMC_CP_WRITE    4u              /* x2: value, x3: which control; x0 back: > 0 is an error */
++#define CTRL_S          0u              /* CP_CTRL_S */
++#define CTRL_NS         1u              /* CP_CTRL_NS */
++#define CP_PWRON        (1u << 1)
++#define CP_RESET_SET    (1u << 2)
++#define CP_START        (1u << 3)
++#define SMC_OTP         0x82001014u     /* (0, 0x2002, 0x1c): ET_DAC_CAL in x2's bits 16-31 */
++
++/* The IPC region while the CP boots: the legacy queues. */
++#define IPC_MAGIC       0x00u
++#define IPC_ACCESS      0x04u
++#define IPC_QUEUE_PTRS  0x08u           /* fmt tx head/tail, fmt rx head/tail, raw tx head/tail, raw rx head/tail */
++#define RAW_TX_HEAD     0x18u
++#define RAW_TX_TAIL     0x1cu
++#define RAW_RX_HEAD     0x20u
++#define RAW_RX_TAIL     0x24u
++#define RAW_TX_BUFF     0x3000u
++#define RAW_TX_SIZE     2084864u
++#define RAW_RX_BUFF     0x200000u
++#define RAW_RX_SIZE     2097152u
++#define MAGIC_BOOT      0x424F4F54u     /* 'BOOT' */
++#define CH_BOOT         215u            /* umts_boot0 */
++#define SIPC5_CFG_BOOT  0xFCu           /* start bits, padding (BOOT_ALIGNED) */
++
++/* What the CP writes into MBX_CP2AP_MSG: an interrupt word, a command in its low six bits when CMD_VALID. */
++#define INT_VALID       0x80u
++#define CMD_VALID       0x40u
++#define CMD_FIELD       0x3fu
++#define CMD_INIT_START  0x01u
++#define CMD_CRASH_RESET 0x07u
++#define CMD_PHONE_START 0x08u
++#define CMD_CRASH_EXIT  0x09u
++#define CMD_PIF_INIT_DONE 0x0du
++#define CMD_INIT_END    0x02u
++#define INT_SEND_DATA   0x01u
++#define MAGIC_IPC       0xAAu
++
++/*
++ * Step two: the SBD link. The channel table is the one Linux builds (init_ctrl_tables) from TWRP's device tree:
++ * the IPC channels other than PDP, in device-tree order, then the two multi-PDP rings as channels 10 and 11
++ * (with QoS off, every PDP channel goes through the first). The layout is init_sbd_link's: descriptors from
++ * 2 KiB (the global descriptor, the rp/wp arrays, then each ring's buffer offsets and sizes), buffers from 64 KiB.
++ */
++struct hm_chan {
++	uint16_t ch, ul_len, ul_size, dl_len, dl_size;
++};
++static const struct hm_chan hm_chans[] = {
++	{ 235, 16, 4096, 32, 4096 },    /* umts_ipc0: FMT */
++	{ 236, 16, 4096, 32, 4096 },    /* umts_ipc1 */
++	{ 245, 16, 2048, 512, 2048 },   /* umts_rfs0: RFS */
++	{ 1, 32, 2048, 64, 2048 },      /* umts_csd */
++	{ 25, 16, 2048, 16, 2048 },     /* umts_router */
++	{ 28, 16, 2048, 128, 2048 },    /* umts_dm0 */
++	{ 244, 16, 2048, 32, 2048 },    /* ipc_loopback0: in TWRP's table too (its log, 2026-12-22) */
++	{ 10, 256, 2048, 256, 2048 },   /* multipdp_hiprio */
++	{ 11, 512, 2048, 1024, 2048 },  /* multipdp */
++};
++#define HM_NCH          (sizeof(hm_chans) / sizeof(hm_chans[0]))
++#define HM_FMT          0               /* link ids */
++#define HM_RFS          2
++#define SBD_DESC        0x800u
++#define SBD_DESC_END    0x10000u
++#define SBD_BUFF        0x10000u
++#define SBD_GDESC_BYTES (12u + 32u * 16u + 32u * 2u * 20u)     /* struct sbd_global_desc, MAX_LINK_CHANNELS 32 */
++#define UL              0
++#define DL              1
++
++struct hm_rb {
++	uint32_t len, size, buffs, addr_v, size_v;     /* offsets in the IPC region */
++};
++static struct hm_rb hm_rb[HM_NCH][2];
++static uint32_t hm_rbps;                         /* u16 rp[UL][n], wp[UL][n], rp[DL][n], wp[DL][n] */
++
++struct hm_toc {
++	char     name[12];
++	uint32_t offset;                /* in RADIO */
++	uint32_t loadaddr;              /* in the CP's address space; the shared memory starts at BOOT's */
++	uint32_t size;
++	uint32_t crc;
++	uint32_t entryid;
++} __attribute__((packed));
++
++static vm_offset_t hm_mbox, hm_ipc, hm_cal;
++static uint32_t hm_info = 0x8, hm_mode, hm_secs = 120;     /* info: sys_rev 8, one SIM (TWRP's log) */
++
++static uint32_t
++hm_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return v;
++}
++
++static void
++hm_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static uint64_t
++hm_smc(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *x2_out)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	if (x2_out != NULL) {
++		*x2_out = x2;
++	}
++	return x0;
++}
++
++/* A CP control register through the secure monitor; -1 if it refused. */
++static int64_t
++hm_ctrl_read(uint32_t which)
++{
++	uint32_t r = (uint32_t)hm_smc(SMC_CP, SMC_CP_READ, 0, which, NULL);
++	if (r & 0xffffu) {
++		printf("HEROLTE MODEM: reading CP_CTRL_%s failed: %u\n", which == CTRL_NS ? "NS" : "S", r & 0xffffu);
++		return -1;
++	}
++	return r >> 16;
++}
++
++static int
++hm_ctrl_write(uint32_t which, uint32_t value)
++{
++	int32_t r = (int32_t)hm_smc(SMC_CP, SMC_CP_WRITE, value, which, NULL);
++	if (r > 0) {
++		printf("HEROLTE MODEM: writing CP_CTRL_%s = %#x failed: %d\n", which == CTRL_NS ? "NS" : "S", value, r);
++		return -1;
++	}
++	return 0;
++}
++
++static void
++hm_cp_power_off(void)
++{
++	int64_t ns = hm_ctrl_read(CTRL_NS);
++	if (ns >= 0 && (ns & CP_PWRON)) {
++		(void)hm_ctrl_write(CTRL_NS, (uint32_t)ns & ~CP_PWRON);
++	}
++	printf("HEROLTE MODEM: CP off (CP_CTRL_NS %#llx -> %#llx)\n", ns, hm_ctrl_read(CTRL_NS));
++}
++
++static off_t
++hm_file_size(const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	off_t size = -1;
++	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vp, ctx) != 0) {
++		return -1;
++	}
++	if (vnode_size(vp, &size, ctx) != 0) {
++		size = -1;
++	}
++	vnode_put(vp);
++	return size;
++}
++
++/* len bytes of a file from off to dst (kernel memory or the write-combined shared memory); 0 or an errno. */
++static int
++hm_read(const char *path, uint64_t off, void *dst, uint32_t len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	for (uint32_t done = 0; done < len && error == 0;) {
++		int n = (int)MIN(len - done, 1024u * 1024u), resid = 0;
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)dst + done, n, (off_t)(off + done), UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (error == 0 && resid == n) {
++			error = EIO;            /* the file ends early */
++		}
++		done += (uint32_t)(n - resid);
++	}
++	vnode_close(vp, FREAD, ctx);
++	return error;
++}
++
++static const struct hm_toc *
++hm_toc_find(const struct hm_toc *toc, const char *name)
++{
++	for (unsigned i = 0; i < 512 / sizeof(*toc); i++) {
++		if (strncmp(toc[i].name, name, sizeof(toc[i].name)) == 0) {
++			return &toc[i];
++		}
++	}
++	return NULL;
++}
++
++/* The CP's mailbox interrupt, if it rang: its word (MBX_CP2AP_MSG) | 0x10000, cleared; else 0. */
++static uint32_t
++hm_mbox_poll(void)
++{
++	uint32_t st = hm_rd(hm_mbox, MB_INTSR0) & 0xffff0000u;
++	if (st == 0) {
++		return 0;
++	}
++	hm_wr(hm_mbox, MB_INTCR0, st);
++	if (st & ~(1u << (16 + IRQ_CP2AP_MSG))) {
++		printf("HEROLTE MODEM: mailbox interrupts %#x (CP active %u)\n", st >> 16, hm_rd(hm_mbox, MB_ISSR(MBX_CP2AP_ACTIVE)));
++	}
++	if (st & (1u << (16 + IRQ_CP2AP_MSG))) {
++		return 0x10000u | (hm_rd(hm_mbox, MB_ISSR(MBX_CP2AP_MSG)) & 0xffffu);
++	}
++	return 0;
++}
++
++/* One SIPC5 frame on the boot channel, into the raw TX queue (no interrupt: the CP's boot loader polls it). */
++static int
++hm_boot_send(uint32_t word)
++{
++	uint8_t frame[8] = { SIPC5_CFG_BOOT, CH_BOOT, 8, 0,
++		             (uint8_t)word, (uint8_t)(word >> 8), (uint8_t)(word >> 16), (uint8_t)(word >> 24) };
++	uint32_t in = hm_rd(hm_ipc, RAW_TX_HEAD), out = hm_rd(hm_ipc, RAW_TX_TAIL);
++	if (in >= RAW_TX_SIZE || out >= RAW_TX_SIZE) {
++		printf("HEROLTE MODEM: raw TX queue pointers %u/%u out of range\n", in, out);
++		return EIO;
++	}
++	for (unsigned i = 0; i < sizeof(frame); i++) {
++		*(volatile uint8_t *)(hm_ipc + RAW_TX_BUFF + (in + i) % RAW_TX_SIZE) = frame[i];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hm_wr(hm_ipc, RAW_TX_HEAD, (in + sizeof(frame)) % RAW_TX_SIZE);
++	return 0;
++}
++
++/* A frame from an RX queue (raw, or fmt to be sure): its channel, and the first word of its payload. */
++struct hm_rxq {
++	const char *name;
++	uint32_t head, tail, buff, size;
++};
++static const struct hm_rxq hm_rxqs[2] = {
++	{ "raw", RAW_RX_HEAD, RAW_RX_TAIL, RAW_RX_BUFF, RAW_RX_SIZE },
++	{ "fmt", 0x10u, 0x14u, 0x2000u, 4096u },
++};
++
++static bool
++hm_boot_recv(const struct hm_rxq *q, uint32_t *ch, uint32_t *word)
++{
++	uint32_t in = hm_rd(hm_ipc, q->head), out = hm_rd(hm_ipc, q->tail);
++	if (in == out || in >= q->size || out >= q->size) {
++		return false;
++	}
++	uint8_t h[8];
++	for (unsigned i = 0; i < sizeof(h); i++) {
++		h[i] = *(volatile uint8_t *)(hm_ipc + q->buff + (out + i) % q->size);
++	}
++	uint32_t len = h[2] | (uint32_t)h[3] << 8, total = len;
++	if ((h[0] & 0xf8u) != 0xf8u || len < 4) {
++		printf("HEROLTE MODEM: %s RX: not a frame (%02x %02x %02x %02x), queue dropped\n", q->name, h[0], h[1], h[2], h[3]);
++		hm_wr(hm_ipc, q->tail, in);
++		return false;
++	}
++	if (h[0] & 0x04u) {
++		total = (len + 7u) & ~7u;       /* padded to 8 */
++	}
++	*ch = h[1];
++	*word = len >= 8 ? (h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24) : 0;
++	hm_wr(hm_ipc, q->tail, (out + total) % q->size);
++	return true;
++}
++
++static int
++hm_handshake(uint32_t send, uint32_t want)
++{
++	if (hm_boot_send(send) != 0) {
++		return EIO;
++	}
++	for (unsigned t = 0; t < 2500; t++) {          /* 5 s */
++		uint32_t m = hm_mbox_poll(), ch, word;
++		if (m) {
++			printf("HEROLTE MODEM: boot: CP rang %#x\n", m & 0xffffu);
++		}
++		for (unsigned q = 0; q < 2; q++) {
++			while (hm_boot_recv(&hm_rxqs[q], &ch, &word)) {
++				printf("HEROLTE MODEM: boot: sent %#x, got %#x on channel %u (%s queue)%s\n", send, word, ch,
++				    hm_rxqs[q].name, ch == CH_BOOT && word == want ? "" : ": not the answer");
++				if (ch == CH_BOOT && word == want) {
++					return 0;
++				}
++			}
++		}
++		IOSleep(2);
++	}
++	printf("HEROLTE MODEM: boot: no answer to %#x\n", send);
++	return ETIMEDOUT;
++}
++
++static int
++hm_boot(void)
++{
++	static struct hm_toc toc[512 / sizeof(struct hm_toc)];
++	off_t radio_size = hm_file_size(HM_RADIO), nv_size = hm_file_size(HM_NV);
++	int error = hm_read(HM_RADIO, 0, toc, sizeof(toc));
++	if (error != 0) {
++		printf("HEROLTE MODEM: %s: error %d\n", HM_RADIO, error);
++		return error;
++	}
++	for (unsigned i = 0; i < sizeof(toc) / sizeof(toc[0]) && toc[i].name[0]; i++) {
++		printf("HEROLTE MODEM: table %.12s offset %#x load %#x size %u\n", toc[i].name, toc[i].offset, toc[i].loadaddr, toc[i].size);
++	}
++	const struct hm_toc *boot = hm_toc_find(toc, "BOOT"), *main = hm_toc_find(toc, "MAIN"), *nv = hm_toc_find(toc, "NV");
++	if (boot == NULL || main == NULL || nv == NULL) {
++		printf("HEROLTE MODEM: BOOT, MAIN or NV missing from the table\n");
++		return EINVAL;
++	}
++	const struct hm_toc *part[3] = { boot, main, nv };
++	for (unsigned i = 0; i < 3; i++) {
++		uint64_t at = (uint64_t)part[i]->loadaddr - boot->loadaddr, end = (uint64_t)part[i]->offset + part[i]->size;
++		if (part[i]->loadaddr < boot->loadaddr || at + part[i]->size > HM_BOOT_BYTES ||
++		    end > (uint64_t)(i == 2 ? nv_size : radio_size)) {
++			printf("HEROLTE MODEM: %.12s does not fit (radio.bin %lld bytes, nv_data.bin %lld)\n", part[i]->name, radio_size, nv_size);
++			return EINVAL;
++		}
++	}
++
++	hm_mbox = ml_io_map(HM_MBOX_PA, 0x1000);
++	hm_cal = ml_io_map(HM_CAL_PA, HM_CAL_BYTES);
++	hm_ipc = ml_io_map_wcomb(HM_IPC_PA, HM_IPC_BYTES);
++	vm_offset_t shm = ml_io_map_wcomb(HM_SHM_PA, HM_BOOT_BYTES);
++	if (!hm_mbox || !hm_cal || !hm_ipc || !shm) {
++		printf("HEROLTE MODEM: mapping failed\n");
++		return ENOMEM;
++	}
++	int64_t ns = hm_ctrl_read(CTRL_NS), s = hm_ctrl_read(CTRL_S);
++	printf("HEROLTE MODEM: CP_CTRL_NS %#llx CP_CTRL_S %#llx\n", ns, s);
++	if (ns < 0 || s < 0) {
++		return EPERM;
++	}
++	if (ns & CP_PWRON) {
++		printf("HEROLTE MODEM: the CP is already on; this step only boots it from off\n");
++		ml_io_unmap(shm, HM_BOOT_BYTES);
++		return EBUSY;
++	}
++
++	/* The firmware, as cbd's IOCTL_SECURITY_REQ (re-init), IOCTL_DPRAM_SEND_BOOT x3, IOCTL_SECURITY_REQ (check). */
++	printf("HEROLTE MODEM: security re-init: %d\n", (int32_t)hm_smc(SMC_CP, 2, 0, 0, NULL));
++	for (unsigned i = 0; i < 3 && error == 0; i++) {
++		error = hm_read(i == 2 ? HM_NV : HM_RADIO, part[i]->offset,
++		    (void *)(shm + (part[i]->loadaddr - boot->loadaddr)), part[i]->size);
++		printf("HEROLTE MODEM: %.12s: %u bytes to +%#x: %d\n", part[i]->name, part[i]->size, part[i]->loadaddr - boot->loadaddr, error);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	ml_io_unmap(shm, HM_BOOT_BYTES);        /* the secure world locks it once checked: no mapping left to touch it */
++	if (error != 0) {
++		return error;
++	}
++	int32_t r = (int32_t)hm_smc(SMC_CP, 0, boot->size, main->size, NULL);       /* an int, as Linux reads it */
++	printf("HEROLTE MODEM: secure firmware check: %d%s\n", r, r == 0 ? " (accepted)" : "");
++	if (r != 0) {
++		return EPERM;
++	}
++
++	/* IOCTL_MODEM_ON */
++	hm_wr(hm_mbox, MB_INTCR1, 0xffffu);
++	hm_wr(hm_mbox, MB_INTMR0, 0xffff0000u & ~(1u << (16 + IRQ_CP2AP_MSG)) & ~(1u << (16 + IRQ_CP2AP_ACTIVE)));
++	hm_wr(hm_mbox, MB_INTCR0, 0xffff0000u);
++	for (unsigned i = 0; i < 64; i++) {
++		hm_wr(hm_mbox, MB_ISSR(i), 0);
++	}
++	hm_wr(hm_mbox, MB_ISSR(MBX_INFO), hm_info);
++	for (uint32_t i = 0; i < HM_CAL_BYTES; i += 4) {
++		hm_wr(hm_ipc, 0x1000u + i, hm_rd(hm_cal, i));
++	}
++	uint64_t x2 = 0;
++	(void)hm_smc(SMC_OTP, 0, 0x2002, 0x1c, &x2);
++	hm_wr(hm_mbox, MB_ISSR(MBX_ET_DAC_CAL), (uint32_t)((x2 >> 16) & 0xffffu));
++	hm_wr(hm_mbox, MB_ISSR(MBX_AP2CP_ACTIVE), 1);
++	printf("HEROLTE MODEM: info %#x, ET_DAC_CAL %#llx\n", hm_info, (x2 >> 16) & 0xffffu);
++	if (hm_ctrl_write(CTRL_NS, (uint32_t)ns | CP_PWRON) != 0 || (s = hm_ctrl_read(CTRL_S)) < 0 ||
++	    hm_ctrl_write(CTRL_S, (uint32_t)s | CP_START) != 0) {
++		return EPERM;
++	}
++	printf("HEROLTE MODEM: CP on: CP_CTRL_NS %#llx CP_CTRL_S %#llx\n", hm_ctrl_read(CTRL_NS), hm_ctrl_read(CTRL_S));
++	IOSleep(300);
++
++	/* IOCTL_MODEM_BOOT_ON: the CP's boot loader says it runs. */
++	uint32_t status = 0;
++	for (unsigned t = 0; t < 100 && (status = hm_rd(hm_mbox, MB_ISSR(MBX_CP2AP_STATUS))) == 0; t++) {
++		IOSleep(20);
++	}
++	printf("HEROLTE MODEM: CP status %u\n", status);
++	if (status == 0) {
++		return ETIMEDOUT;
++	}
++
++	/* IOCTL_MODEM_DL_START: empty queues, the boot magic. */
++	for (uint32_t off = IPC_QUEUE_PTRS; off <= RAW_RX_TAIL; off += 4) {
++		hm_wr(hm_ipc, off, 0);
++	}
++	hm_wr(hm_ipc, IPC_MAGIC, MAGIC_BOOT);
++	if (hm_rd(hm_ipc, IPC_MAGIC) != MAGIC_BOOT) {
++		printf("HEROLTE MODEM: the boot magic does not stick (%#x)\n", hm_rd(hm_ipc, IPC_MAGIC));
++		return EIO;
++	}
++
++	/* cbd's handshake */
++	if ((error = hm_handshake(0x900d, 0xa00d)) != 0 || (error = hm_handshake(0x9f00, 0xaf00)) != 0) {
++		return error;
++	}
++
++	/* IOCTL_MODEM_BOOT_OFF waits up to 15 s for the CP's first command. */
++	for (unsigned t = 0; t < 7500; t++) {
++		uint32_t m = hm_mbox_poll(), cmd = m & CMD_FIELD;
++		if (m && (m & CMD_VALID)) {
++			printf("HEROLTE MODEM: CP command %#x (word %#x)\n", cmd, m & 0xffffu);
++			if (cmd == CMD_INIT_START || cmd == CMD_PHONE_START) {
++				printf("HEROLTE MODEM: the CP booted and asks for its IPC link (%s): step one works\n",
++				    cmd == CMD_INIT_START ? "INIT_START" : "PHONE_START");
++				return 0;
++			}
++			if (cmd == CMD_CRASH_RESET || cmd == CMD_CRASH_EXIT) {
++				printf("HEROLTE MODEM: the CP crashed\n");
++				return EIO;
++			}
++		} else if (m) {
++			printf("HEROLTE MODEM: CP rang %#x\n", m & 0xffffu);
++		}
++		IOSleep(2);
++	}
++	printf("HEROLTE MODEM: no command from the CP in 15 s\n");
++	return ETIMEDOUT;
++}
++
++static uint16_t
++hm_rd16(uint32_t off)
++{
++	uint16_t v = *(volatile uint16_t *)(hm_ipc + off);
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return v;
++}
++
++static void
++hm_wr16(uint32_t off, uint16_t v)
++{
++	*(volatile uint16_t *)(hm_ipc + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static uint32_t
++hm_rbp(unsigned id, unsigned dir, bool wp)
++{
++	return hm_rbps + 2u * (uint32_t)(HM_NCH * (dir * 2u + (wp ? 1u : 0u)) + id);
++}
++
++static void
++hm_ring_cp(uint32_t word)
++{
++	hm_wr(hm_mbox, MB_ISSR(MBX_AP2CP_MSG), word);
++	hm_wr(hm_mbox, MB_INTGR1, 1u << INT_AP2CP_MSG);
++}
++
++static void
++hm_sbd_layout(void)
++{
++	uint32_t d = SBD_DESC, b = SBD_BUFF, g = SBD_DESC;
++	for (uint32_t o = SBD_DESC; o < SBD_DESC_END; o += 4) {
++		hm_wr(hm_ipc, o, 0);
++	}
++	d += SBD_GDESC_BYTES;
++	hm_rbps = d;
++	d += 8u * (uint32_t)HM_NCH;
++	hm_wr(hm_ipc, g + 0, 1);                        /* version */
++	hm_wr(hm_ipc, g + 4, (uint32_t)HM_NCH);
++	hm_wr(hm_ipc, g + 8, hm_rbps);
++	for (unsigned i = 0; i < HM_NCH; i++) {
++		for (unsigned dir = UL; dir <= DL; dir++) {
++			struct hm_rb *r = &hm_rb[i][dir];
++			r->len = dir == UL ? hm_chans[i].ul_len : hm_chans[i].dl_len;
++			r->size = dir == UL ? hm_chans[i].ul_size : hm_chans[i].dl_size;
++			r->buffs = b;
++			b += r->len * r->size;
++			r->addr_v = d;
++			d += r->len * 4u;
++			r->size_v = d;
++			d += r->len * 4u;
++			for (uint32_t k = 0; k < r->len; k++) {
++				hm_wr(hm_ipc, r->addr_v + 4u * k, r->buffs + k * r->size);
++				hm_wr(hm_ipc, r->size_v + 4u * k, 0);
++			}
++			uint32_t desc = g + 12u + 32u * 16u + (i * 2u + dir) * 20u;     /* struct sbd_rb_desc */
++			hm_wr16(desc + 0, hm_chans[i].ch);
++			hm_wr16(desc + 2, 0);
++			hm_wr16(desc + 4, (uint16_t)dir);
++			hm_wr16(desc + 6, 1);                   /* signalling: interrupt */
++			hm_wr(hm_ipc, desc + 8, INT_VALID | INT_SEND_DATA);
++			hm_wr16(desc + 12, (uint16_t)r->len);
++			hm_wr16(desc + 14, (uint16_t)i);
++			hm_wr16(desc + 16, (uint16_t)r->size);
++			hm_wr16(desc + 18, 0);                  /* payload offset */
++			uint32_t chan = g + 12u + i * 16u;              /* struct sbd_rb_channel */
++			hm_wr(hm_ipc, chan + (dir == UL ? 0u : 8u), desc);
++			hm_wr(hm_ipc, chan + (dir == UL ? 4u : 12u), r->addr_v);
++		}
++	}
++	printf("HEROLTE MODEM: SBD: %u channels, descriptors to %#x, buffers to %#x\n", (unsigned)HM_NCH, d, b);
++}
++
++/* One frame into a ring towards the CP; the caller rings the CP. */
++static int
++hm_tx_frame(unsigned id, const uint8_t *frame, uint32_t n)
++{
++	const struct hm_rb *r = &hm_rb[id][UL];
++	uint32_t in = hm_rd16(hm_rbp(id, UL, true)), out = hm_rd16(hm_rbp(id, UL, false));
++	if (in >= r->len || out >= r->len || (in + 1) % r->len == out || n > r->size) {
++		printf("HEROLTE MODEM: ring %u full or frame too big (in %u out %u, %u bytes)\n", id, in, out, n);
++		return ENOSPC;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		*(volatile uint8_t *)(hm_ipc + r->buffs + in * r->size + i) = frame[i];
++	}
++	hm_wr(hm_ipc, r->size_v + 4u * in, n);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hm_wr16(hm_rbp(id, UL, true), (uint16_t)((in + 1) % r->len));
++	return 0;
++}
++
++/* An IPC message out on FMT or RFS: SIPC5 link frames, split as Linux splits them past the ring's buffer size. */
++static uint8_t hm_info_id[HM_NCH];
++static int
++hm_send(unsigned id, const uint8_t *msg, uint32_t n)
++{
++	static uint8_t frame[4096];
++	uint32_t max = hm_rb[id][UL].size, done = 0;
++	bool multi = n + 4u > max;
++	if (multi) {
++		hm_info_id[id] = (uint8_t)((hm_info_id[id] + 1u) & 0x7fu);
++	}
++	do {
++		uint32_t hdr = multi ? 5u : 4u, chunk = MIN(n - done, max - hdr);
++		frame[0] = multi ? 0xfbu : 0xf8u;
++		frame[1] = (uint8_t)hm_chans[id].ch;
++		frame[2] = (uint8_t)(hdr + chunk);
++		frame[3] = (uint8_t)((hdr + chunk) >> 8);
++		if (multi) {
++			frame[4] = (uint8_t)((done + chunk < n ? 0x80u : 0u) | hm_info_id[id]);
++		}
++		memcpy(frame + hdr, msg + done, chunk);
++		int error = hm_tx_frame(id, frame, hdr + chunk);
++		if (error != 0) {
++			return error;
++		}
++		done += chunk;
++	} while (done < n);
++	hm_ring_cp(INT_VALID | INT_SEND_DATA);
++	return 0;
++}
++
++static uint8_t hm_mseq = 1;
++static void
++hm_fmt_send(uint16_t cmd, uint8_t type, const void *data, uint32_t n)
++{
++	uint8_t m[64];
++	uint32_t len = 7u + n;
++	m[0] = (uint8_t)len;
++	m[1] = (uint8_t)(len >> 8);
++	m[2] = hm_mseq++;
++	m[3] = 0xff;
++	m[4] = (uint8_t)(cmd >> 8);
++	m[5] = (uint8_t)cmd;
++	m[6] = type;
++	memcpy(m + 7, data, MIN(n, sizeof(m) - 7u));
++	printf("HEROLTE MODEM: >> %#06x type %u: %d\n", cmd, type, hm_send(HM_FMT, m, len));
++}
++
++static bool hm_normal_power;
++
++static void
++hm_on_fmt(const uint8_t *p, uint32_t n)
++{
++	if (n < 7) {
++		return;
++	}
++	uint16_t cmd = (uint16_t)(p[4] << 8 | p[5]);
++	const uint8_t *d = p + 7;
++	uint32_t dn = n - 7;
++	printf("HEROLTE MODEM: << %#06x type %u, %u bytes: %02x %02x %02x %02x\n", cmd, p[6], dn,
++	    dn > 0 ? d[0] : 0, dn > 1 ? d[1] : 0, dn > 2 ? d[2] : 0, dn > 3 ? d[3] : 0);
++	switch (cmd) {
++	case 0x0101: {                                  /* PWR_PHONE_PWR_UP: who are you */
++		uint8_t magic = 0xff;
++		hm_fmt_send(0x0a01, 2, &magic, 1);
++		break;
++	}
++	case 0x0a01:                                    /* MISC_ME_VERSION */
++		if (dn > 33) {
++			printf("HEROLTE MODEM: modem software %.32s, hardware %.32s\n", (const char *)d + 1, (const char *)d + 33);
++		}
++		break;
++	case 0x0407:                                    /* SMS_DEVICE_READY: normal power, once */
++		if (!hm_normal_power) {
++			uint8_t normal[2] = { 0x02, 0x02 };
++			hm_fmt_send(0x0107, 1, normal, 2);
++			hm_normal_power = true;
++		}
++		break;
++	case 0x0501:                                    /* SEC_PIN_STATUS */
++		if (dn >= 1) {
++			printf("HEROLTE MODEM: SIM status %#x%s\n", d[0], d[0] == 0 ? " (ready)" : d[0] == 0x80 ? " (no card)" : "");
++		}
++		break;
++	case 0x0805:                                    /* NET_REGIST */
++		if (dn >= 3) {
++			printf("HEROLTE MODEM: registration: act %#x domain %u status %u%s\n", d[0], d[1], d[2],
++			    d[2] == 2 ? " (home)" : d[2] == 6 ? " (roaming)" : d[2] == 3 ? " (searching)" : "");
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++static void
++hm_on_rfs(const uint8_t *p, uint32_t n)
++{
++	static uint8_t reply[6 + 9 + 0x4000];
++	if (n < 6) {
++		return;
++	}
++	uint8_t index = p[4], id = p[5];
++	uint32_t off = 0, len = 0;
++	if (n >= 14) {
++		memcpy(&off, p + 6, 4);
++		memcpy(&len, p + 10, 4);
++	}
++	printf("HEROLTE MODEM: << RFS %#x id %u offset %#x length %u\n", index, id, off, len);
++	if (index != 1 && index != 2) {
++		return;
++	}
++	uint32_t data = 0;
++	reply[6] = 1;                                   /* confirm */
++	if (index == 1) {                               /* NV_READ_ITEM, from nv_data.bin */
++		data = MIN(len, (uint32_t)sizeof(reply) - 15u);
++		if (hm_read(HM_NV, off, reply + 15, data) != 0) {
++			reply[6] = 0;
++			data = 0;
++		}
++	}
++	memcpy(reply + 7, &off, 4);
++	memcpy(reply + 11, index == 1 ? &data : &len, 4);       /* NV_WRITE_ITEM: "written", and nothing kept */
++	uint32_t total = 15u + data;
++	memcpy(reply, &total, 4);
++	reply[4] = index;
++	reply[5] = id;
++	(void)hm_send(HM_RFS, reply, total);
++}
++
++/*
++ * Everything the CP put in its rings towards the AP; FMT and RFS answered, the rest counted. A frame longer than a
++ * ring's buffer goes on, without a header, in the next buffers (Linux's check_more); a message longer than a frame
++ * comes as several frames whose control byte says more follows (SIPC5 multi-frame).
++ */
++struct hm_rx_state {
++	uint32_t have;                  /* bytes of the message so far */
++	uint32_t total, rcvd;           /* a frame spilling into further buffers */
++	bool more, last;
++};
++static unsigned hm_dropped;
++
++static void
++hm_rx_slot(unsigned id, uint32_t slot, uint32_t len, uint8_t *m, uint32_t cap, struct hm_rx_state *st)
++{
++	const struct hm_rb *r = &hm_rb[id][DL];
++	vm_offset_t src = hm_ipc + r->buffs + slot * r->size;
++	uint32_t from = 0, to = len;
++	if (!st->more) {
++		uint8_t f[5];
++		for (unsigned i = 0; i < sizeof(f); i++) {
++			f[i] = *(volatile uint8_t *)(src + i);
++		}
++		uint32_t frame = f[2] | (uint32_t)f[3] << 8;
++		bool multi = (f[0] & 0x03u) == 0x03u;
++		from = multi ? 5u : (f[0] & 0x02u) ? 6u : 4u;
++		if ((f[0] & 0xf8u) != 0xf8u || f[1] != hm_chans[id].ch || frame < from) {
++			printf("HEROLTE MODEM: ring %u: not a frame (%02x %02x %02x %02x)\n", id, f[0], f[1], f[2], f[3]);
++			st->have = 0;
++			return;
++		}
++		st->last = !multi || !(f[4] & 0x80u);
++		if (frame > len) {
++			st->more = true;
++			st->total = frame;
++			st->rcvd = len;
++		} else {
++			to = frame;                     /* without padding */
++		}
++	} else {
++		to = MIN(len, st->total - st->rcvd);
++		st->rcvd += len;
++		if (st->rcvd >= st->total) {
++			st->more = false;
++		}
++	}
++	if (st->have + (to - from) > cap) {
++		printf("HEROLTE MODEM: ring %u: message too long, dropped\n", id);
++		st->have = 0;
++		st->more = false;
++		return;
++	}
++	for (uint32_t i = from; i < to; i++) {
++		m[st->have++] = *(volatile uint8_t *)(src + i);
++	}
++	if (!st->more && st->last) {
++		if (id == HM_FMT) {
++			hm_on_fmt(m, st->have);
++		} else {
++			hm_on_rfs(m, st->have);
++		}
++		st->have = 0;
++	}
++}
++
++static void
++hm_rx_all(void)
++{
++	static uint8_t buf[2][0x10000];                 /* FMT, RFS: a message being put together */
++	static struct hm_rx_state st[2];
++	for (unsigned id = 0; id < HM_NCH; id++) {
++		const struct hm_rb *r = &hm_rb[id][DL];
++		uint32_t wp = hm_rd16(hm_rbp(id, DL, true)), rp = hm_rd16(hm_rbp(id, DL, false));
++		while (rp != wp && rp < r->len && wp < r->len) {
++			uint32_t len = hm_rd(hm_ipc, r->size_v + 4u * rp) & 0xffffu;
++			if ((id == HM_FMT || id == HM_RFS) && len > 0 && len <= r->size) {
++				unsigned k = id == HM_FMT ? 0 : 1;
++				hm_rx_slot(id, rp, len, buf[k], sizeof(buf[k]), &st[k]);
++			} else {
++				hm_dropped++;
++			}
++			rp = (rp + 1) % r->len;
++			hm_wr16(hm_rbp(id, DL, false), (uint16_t)rp);
++		}
++	}
++}
++
++static int
++hm_link(void)
++{
++	hm_sbd_layout();
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hm_ring_cp(INT_VALID | CMD_VALID | CMD_PIF_INIT_DONE);
++	printf("HEROLTE MODEM: PIF_INIT_DONE -> CP\n");
++	for (unsigned t = 0; t < 7500; t++) {           /* 15 s for PHONE_START */
++		uint32_t m = hm_mbox_poll();
++		if (m && (m & CMD_VALID) && (m & CMD_FIELD) == CMD_PHONE_START) {
++			hm_wr(hm_ipc, IPC_ACCESS, 0);
++			hm_wr(hm_ipc, IPC_MAGIC, 0);
++			for (uint32_t off = IPC_QUEUE_PTRS; off <= RAW_RX_TAIL; off += 4) {
++				hm_wr(hm_ipc, off, 0);
++			}
++			hm_wr(hm_ipc, IPC_MAGIC, MAGIC_IPC);
++			hm_wr(hm_ipc, IPC_ACCESS, 1);
++			hm_ring_cp(INT_VALID | CMD_VALID | CMD_INIT_END);
++			printf("HEROLTE MODEM: PHONE_START <- CP, INIT_END -> CP: the IPC link is up\n");
++			return 0;
++		}
++		if (m) {
++			printf("HEROLTE MODEM: CP rang %#x while waiting for PHONE_START\n", m & 0xffffu);
++		}
++		IOSleep(2);
++	}
++	printf("HEROLTE MODEM: no PHONE_START in 15 s\n");
++	return ETIMEDOUT;
++}
++
++static void
++hm_talk(uint32_t secs)
++{
++	uint64_t ticks = 0;
++	uint8_t asked = 0;
++	for (uint32_t t = 0; t < secs * 100u; t++) {    /* 10 ms steps */
++		uint32_t m = hm_mbox_poll();
++		if (m && (m & CMD_VALID)) {
++			uint32_t cmd = m & CMD_FIELD;
++			printf("HEROLTE MODEM: CP command %#x\n", cmd);
++			if (cmd == CMD_PHONE_START) {
++				hm_ring_cp(INT_VALID | CMD_VALID | CMD_INIT_END);
++			} else if (cmd == CMD_CRASH_RESET || cmd == CMD_CRASH_EXIT) {
++				printf("HEROLTE MODEM: the CP crashed\n");
++				return;
++			}
++		}
++		hm_rx_all();
++		if (hm_normal_power && ++ticks % 1000u == 0) {  /* every 10 s */
++			uint8_t regist[2] = { 0xff, (asked++ & 1u) ? 3 : 2 };
++			hm_fmt_send(0x0501, 2, NULL, 0);
++			hm_fmt_send(0x0805, 2, regist, 2);
++		}
++		IOSleep(10);
++	}
++	printf("HEROLTE MODEM: %u frames on other channels left unread\n", hm_dropped);
++}
++
++static void
++hm_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	/* The drop zone writes the files once launchd has remounted the root volume: wait for both, whole. */
++	off_t last = -1;
++	for (unsigned t = 0; t < 300; t++) {           /* up to 5 minutes */
++		off_t radio = hm_file_size(HM_RADIO), nv = hm_file_size(HM_NV);
++		if (radio > 512 && nv > 0 && radio + nv == last) {
++			break;
++		}
++		last = (radio > 0 && nv > 0) ? radio + nv : -1;
++		IOSleep(1000);
++	}
++	if (last <= 0) {
++		printf("HEROLTE MODEM: %s or %s missing\n", HM_RADIO, HM_NV);
++		return;
++	}
++	int error = hm_boot();
++	printf("HEROLTE MODEM: step one: %s (%d)\n", error == 0 ? "done" : "failed", error);
++	if (error == 0 && hm_mode >= 2 && (error = hm_link()) == 0) {
++		hm_talk(hm_secs);
++	}
++	if (hm_mbox) {
++		hm_cp_power_off();
++	}
++}
++
++void
++herolte_modem_start(void)
++{
++	thread_t thread;
++	PE_parse_boot_argn("heromodem", &hm_mode, sizeof(hm_mode));
++	PE_parse_boot_argn("heromodem_info", &hm_info, sizeof(hm_info));
++	PE_parse_boot_argn("heromodem_secs", &hm_secs, sizeof(hm_secs));
++	if (hm_mode && kernel_thread_start(hm_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 8692b66..43adc74 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1080,6 +1080,7 @@ bsd_init(void)
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ extern void herolte_drop_apply(void);
+ extern void herolte_wifi_early(void);
++extern void herolte_modem_start(void);
+ #endif
+ 
+ void
+@@ -1113,6 +1114,8 @@ bsdinit_task(void)
+ 	herolte_drop_apply();
+ 	/* en0 for the Wi-Fi before wifid and configd look for it (bsd/dev/herolte_wifi.c) */
+ 	herolte_wifi_early();
++	/* heromodem=1: the cellular modem, first step (bsd/dev/herolte_modem.c) */
++	herolte_modem_start();
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;

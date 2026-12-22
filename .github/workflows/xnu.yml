@@ -151,13 +151,6 @@ jobs:
             -C .. sdk-kernel-platform
           ls -la buildtree.tgz
 
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: xnu-buildtree-${{ matrix.runner }}
-          path: buildtree.tgz
-          retention-days: 7
-
       - name: Inspect closed KDK support libs
         if: always()
         run: |
